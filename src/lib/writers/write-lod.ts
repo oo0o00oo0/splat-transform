@@ -39,22 +39,13 @@ type IdentityManifestFile = {
     count: number;
     sidecars: {
         sourceSplatId: string;
-        atomId: string;
-        chunkId: string;
-        flags: string;
     };
 };
 
 const identityColumns = {
     sourceSplatId: 'source_splat_id',
     atomId: 'atom_id',
-    chunkId: 'chunk_id',
-    flags: 'lod_identity_flags'
-};
-
-const identityFlag = {
-    aggregateSource: 1 << 3,
-    unsafeWrite: 1 << 7
+    chunkId: 'chunk_id'
 };
 
 const boundUnion = (result: Aabb, a: Aabb, b: Aabb) => {
@@ -170,18 +161,6 @@ const encodeU32 = (values: TypedArray) => {
     for (let i = 0; i < values.length; ++i) {
         view.setUint32(i * 4, values[i] >>> 0, true);
     }
-    return result;
-};
-
-const encodeFlags = (dataTable: DataTable, lodValue: number) => {
-    const source = dataTable.getColumnByName(identityColumns.flags)?.data;
-    const result = new Uint8Array(dataTable.numRows);
-    const lodFlag = lodValue > 0 ? identityFlag.aggregateSource | identityFlag.unsafeWrite : 0;
-
-    for (let i = 0; i < result.length; ++i) {
-        result[i] = ((source?.[i] ?? 0) | lodFlag) & 0xff;
-    }
-
     return result;
 };
 
@@ -418,31 +397,13 @@ const writeLod = async (options: WriteLodOptions, fs: FileSystem) => {
                         resolve(outputDir, `${identityPrefix}.source_splat_id.u32.bin`),
                         encodeU32(unitDataTable.getColumnByName(identityColumns.sourceSplatId)!.data)
                     );
-                    await writeBytes(
-                        fs,
-                        resolve(outputDir, `${identityPrefix}.atom_id.u32.bin`),
-                        encodeU32(unitDataTable.getColumnByName(identityColumns.atomId)!.data)
-                    );
-                    await writeBytes(
-                        fs,
-                        resolve(outputDir, `${identityPrefix}.chunk_id.u32.bin`),
-                        encodeU32(unitDataTable.getColumnByName(identityColumns.chunkId)!.data)
-                    );
-                    await writeBytes(
-                        fs,
-                        resolve(outputDir, `${identityPrefix}.flags.u8.bin`),
-                        encodeFlags(unitDataTable, lodValue)
-                    );
 
                     identityFiles.push({
                         fileIndex,
                         filename,
                         count: unitDataTable.numRows,
                         sidecars: {
-                            sourceSplatId: `${identityPrefix}.source_splat_id.u32.bin`,
-                            atomId: `${identityPrefix}.atom_id.u32.bin`,
-                            chunkId: `${identityPrefix}.chunk_id.u32.bin`,
-                            flags: `${identityPrefix}.flags.u8.bin`
+                            sourceSplatId: `${identityPrefix}.source_splat_id.u32.bin`
                         }
                     });
                 }
@@ -473,17 +434,6 @@ const writeLod = async (options: WriteLodOptions, fs: FileSystem) => {
             version: 1,
             fixture: false,
             visualPayload: 'playcanvas-streamed-sog',
-            lodPackageId: basename(outputDir),
-            address: ['lod_package_id', 'file_index', 'local_splat_index'],
-            source: {
-                sourceSplatIdColumn: identityColumns.sourceSplatId,
-                atomIdColumn: identityColumns.atomId,
-                chunkIdColumn: identityColumns.chunkId,
-                flagsColumn: identityColumns.flags,
-                atomIdMap: 'source/atom_id.u32.bin',
-                chunks: 'source/chunks.json',
-                summary: 'source/reef-sample-summary.json'
-            },
             files: identityFiles.sort((a, b) => a.fileIndex - b.fileIndex)
         }));
         await writeBytes(fs, resolve(outputDir, 'identity.json'), identityJson);
