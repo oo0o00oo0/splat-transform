@@ -1,6 +1,24 @@
 // Data table
-export { Column, DataTable, combine, convertToSpace, computeSummary, sortMortonOrder, sortByVisibility, simplifyGaussians, getSHBands } from './data-table';
-export type { TypedArray, ColumnType, Row, ColumnStats, SummaryData } from './data-table';
+export {
+    Column,
+    DataTable,
+    buildGroupLadder,
+    combine,
+    convertToSpace,
+    computeSummary,
+    sortMortonOrder,
+    sortByVisibility,
+    simplifyGaussians,
+    getSHBands
+} from './data-table';
+export type {
+    TypedArray,
+    ColumnType,
+    Row,
+    ColumnStats,
+    SimplifyGaussiansOptions,
+    SummaryData
+} from './data-table';
 
 // Utils
 export {
@@ -47,8 +65,59 @@ export type { FileSystem, Writer } from './io/write';
 export { readKsplat, readLcc, readMjs, readPly, readSog, readSplat, readSpz } from './readers';
 
 // Individual writers (for advanced use)
-export { writeSog, writeSpz, writePly, writeCompressedPly, writeCsv, writeHtml, writeImage, writeLod, writeGlb, writeVoxel } from './writers';
-export type { WriteImageOptions, WriteVoxelOptions, VoxelMetadata } from './writers';
+export {
+    CHUNK_STORE_COMPONENTS,
+    CHUNK_STORE_MAGIC,
+    CHUNK_STORE_VERSION,
+    DEFAULT_CHUNK_STORE_LEVELS,
+    DEFAULT_CHUNK_STORE_UNIT_ROWS,
+    DEFAULT_REST_BASE,
+    DEFAULT_REST_CELL_M,
+    DEFAULT_SHARED_PALETTE_SIZE,
+    NONE_ID,
+    assignSharedHarmonicsPalette,
+    buildChunkStoreLadders,
+    computeHilbertOrder,
+    decodeUnitIdentity,
+    encodeHarmonicsPalette,
+    encodeHarmonicsPaletteFromFloat32,
+    fitSharedHarmonicsPalette,
+    hilbert2d,
+    opacityByte,
+    packChunkStoreRanges,
+    readChunkStoreIndex,
+    readChunkStoreTables,
+    writeChunkStore,
+    writeChunkStoreFromLadders,
+    writeSog,
+    writeSpz,
+    writePly,
+    writeCompressedPly,
+    writeCsv,
+    writeHtml,
+    writeImage,
+    writeLod,
+    writeGlb,
+    writeVoxel
+} from './writers';
+export type {
+    ChunkMemberTables,
+    ChunkStoreGroupPlan,
+    ChunkStoreLadderSet,
+    ChunkStoreLevelData,
+    ChunkStoreSummary,
+    DecodedUnitIdentity,
+    FitSharedHarmonicsPaletteOptions,
+    ParsedChunkStoreIndex,
+    ParsedChunkStoreTableSet,
+    SharedHarmonicsPalette,
+    WriteChunkStoreOptions,
+    WriteImageOptions,
+    WriteLodOptions,
+    WriteSogOptions,
+    WriteVoxelOptions,
+    VoxelMetadata
+} from './writers';
 
 // Renderer (for advanced use)
 export { renderSplats, buildCameraBasis } from './render';

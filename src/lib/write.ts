@@ -120,6 +120,7 @@ const writeFile = async (writeOptions: WriteOptions, fs: FileSystem) => {
                 dataTable,
                 bundle: outputFormat === 'sog-bundle',
                 iterations: options.iterations,
+                seed: options.seed,
                 createDevice
             }, fs);
             break;
@@ -129,6 +130,9 @@ const writeFile = async (writeOptions: WriteOptions, fs: FileSystem) => {
                 dataTable,
                 envDataTable,
                 iterations: options.iterations,
+                sharedPalette: options.sharedPalette,
+                seed: options.seed,
+                paletteSize: options.paletteSize,
                 createDevice,
                 chunkCount: options.lodChunkCount,
                 chunkExtent: options.lodChunkExtent

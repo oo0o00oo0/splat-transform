@@ -13,6 +13,15 @@ type Options = {
     /** Number of iterations for SOG SH compression (higher = better quality). Default: 10 */
     iterations: number;
 
+    /** Optional deterministic seed for SH palette k-means clustering. */
+    seed?: number;
+
+    /** Use one shared seeded harmonics palette across LOD units (Ruling 1(b)). */
+    sharedPalette?: boolean;
+
+    /** Maximum entries for shared harmonics palette (default: 65536). */
+    paletteSize?: number;
+
     /** LOD levels to read from LCC input */
     lodSelect: number[];
 

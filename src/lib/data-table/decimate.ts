@@ -622,32 +622,48 @@ const sortByVisibility = (dataTable: DataTable, indices: Uint32Array): void => {
     for (let i = 0; i < indices.length; i++) indices[i] = tmp[order[i]];
 };
 
-// ====================== MAIN: simplifyGaussians ======================
+type SimplifyGaussiansOptions = {
+    /** Column name holding per-row group ids; pairwise merges occur strictly within each group. */
+    groupColumn?: string;
+    /** Explicit per-row group ids aligned with `dataTable.numRows`; merges occur strictly within each group. */
+    groupIds?: Int32Array | Uint32Array | readonly number[];
+    /** Per-group target row count callback (clamped to ladder floor 1); defaults to proportional scaling. */
+    targetForGroup?: (groupCount: number, groupId: number) => number;
+    /**
+     * When `true`, cleanly stop decimating if a group yields no k-NN edges or finite-cost pairs
+     * instead of throwing. Defaults to `true` for grouped calls and `false` for ungrouped calls.
+     */
+    skipNoEdges?: boolean;
+};
 
-/**
- * Simplifies a Gaussian splat DataTable to a target number of splats by
- * progressive pair-wise merging of nearest-neighbor gaussians.
- *
- * The merge math is derived from sparkjsdev/spark `gsplat.rs::new_merged`
- * (area·α weighted, mass-conserving opacity, no filter floor, opacity
- * clamped at 1). It preserves color fidelity through multiple iterations
- * far better than the NanoGS Porter-Duff opacity + volume-weighted formula
- * does — color drift / over-saturation is essentially gone even at
- * aggressive reductions.
- *
- * @param dataTable - The input splat DataTable.
- * @param targetCount - The desired number of output splats.
- * @param createDevice - Optional factory yielding a `GraphicsDevice`. When supplied, KNN and edge-cost run on the GPU; otherwise the CPU KD-tree path is used.
- * @returns A new DataTable with approximately `targetCount` splats.
- */
-const simplifyGaussians = async (
+const concatTables = (tables: DataTable[], template: DataTable): DataTable => {
+    const totalRows = tables.reduce((acc, t) => acc + t.numRows, 0);
+    const cols = template.columns.map((c, ci) => {
+        const Ctor = c.data.constructor as new (len: number) => any;
+        const out = new Ctor(totalRows);
+        let offset = 0;
+        for (let ti = 0; ti < tables.length; ++ti) {
+            const src = tables[ti].columns[ci].data;
+            out.set(src, offset);
+            offset += src.length;
+        }
+        return new Column(c.name, out);
+    });
+    return new DataTable(cols, template.transform);
+};
+
+const simplifySingleGroup = async (
     dataTable: DataTable,
     targetCount: number,
-    createDevice?: DeviceCreator
+    createDevice?: DeviceCreator,
+    skipNoEdges = false
 ): Promise<DataTable> => {
     const N = dataTable.numRows;
     if (N <= targetCount || targetCount <= 0) {
         return targetCount <= 0 ? dataTable.clone({ rows: [] }) : dataTable;
+    }
+    if (N <= 1 && skipNoEdges) {
+        return dataTable;
     }
 
     // Mirrors the factory contract used by `filterFloaters` — the caller
@@ -857,6 +873,9 @@ const simplifyGaussians = async (
             // regardless of how many earlier iterations succeeded.
             if (edgeCount === 0) {
                 g.end();
+                if (skipNoEdges) {
+                    break;
+                }
                 const cause = device ?
                     'the GPU step likely failed (e.g. out-of-memory)' :
                     'the input is likely degenerate (e.g. non-finite positions)';
@@ -1004,6 +1023,9 @@ const simplifyGaussians = async (
             // not a legitimate stop. Fatal regardless of prior progress.
             if (pairs.length === 0) {
                 g.end();
+                if (skipNoEdges) {
+                    break;
+                }
                 const cause = device ?
                     'the GPU step likely failed (e.g. out-of-memory) or produced non-finite costs' :
                     'cost computation produced only non-finite values (e.g. non-finite inputs)';
@@ -1124,4 +1146,107 @@ const simplifyGaussians = async (
     }
 };
 
-export { sortByVisibility, simplifyGaussians };
+// ====================== MAIN: simplifyGaussians ======================
+
+/**
+ * Simplifies a Gaussian splat DataTable to a target number of splats by
+ * progressive pair-wise merging of nearest-neighbor gaussians.
+ *
+ * When `options.groupColumn` or `options.groupIds` is provided, simplification
+ * runs independently per group with a floor of 1 row per group so pairwise
+ * merges never cross group boundaries and groups with no edges are skipped
+ * cleanly instead of throwing.
+ *
+ * @param dataTable - The input splat DataTable.
+ * @param targetCount - The desired number of output splats.
+ * @param createDevice - Optional factory yielding a `GraphicsDevice`.
+ * @param options - Optional group-keyed / no-edge settings.
+ * @returns A new DataTable with approximately `targetCount` splats.
+ */
+const simplifyGaussians = async (
+    dataTable: DataTable,
+    targetCount: number,
+    createDevice?: DeviceCreator,
+    options?: SimplifyGaussiansOptions
+): Promise<DataTable> => {
+    const N = dataTable.numRows;
+    if (N === 0 || targetCount <= 0) {
+        return dataTable.clone({ rows: [] });
+    }
+
+    const groupKeys = options?.groupIds ?? (options?.groupColumn ? dataTable.getColumnByName(options.groupColumn)?.data : undefined);
+    if (options?.groupColumn && !groupKeys) {
+        throw new Error(`simplifyGaussians groupColumn '${options.groupColumn}' not found in DataTable`);
+    }
+    if (groupKeys) {
+        if (groupKeys.length !== N) {
+            throw new Error(`simplifyGaussians groupIds length (${groupKeys.length}) != numRows (${N})`);
+        }
+        const groups = new Map<number, number[]>();
+        for (let i = 0; i < N; ++i) {
+            const gid = Number(groupKeys[i]);
+            let list = groups.get(gid);
+            if (!list) {
+                list = [];
+                groups.set(gid, list);
+            }
+            list.push(i);
+        }
+
+        const skipNoEdges = options?.skipNoEdges ?? true;
+        const simplifiedGroups: DataTable[] = [];
+        for (const [gid, rowIndices] of groups) {
+            const groupCount = rowIndices.length;
+            const rawTarget = options?.targetForGroup ?
+                options.targetForGroup(groupCount, gid) :
+                Math.ceil((groupCount * targetCount) / N);
+            const want = Math.max(1, Math.min(groupCount, rawTarget));
+            const groupTable = dataTable.clone({ rows: rowIndices });
+            if (groupCount <= want || groupCount <= 1) {
+                simplifiedGroups.push(groupTable);
+            } else {
+                simplifiedGroups.push(await simplifySingleGroup(groupTable, want, createDevice, skipNoEdges));
+            }
+        }
+        return concatTables(simplifiedGroups, dataTable);
+    }
+
+    if (N <= targetCount) {
+        return dataTable;
+    }
+
+    return simplifySingleGroup(dataTable, targetCount, createDevice, options?.skipNoEdges ?? false);
+};
+
+/**
+ * Builds a single group's halving LOD ladder (`ceil(n / 2^k)`, floor 1 row) without ever merging across groups.
+ * Level 0 is `groupTable`; each level `k >= 1` is simplified from level `k - 1`.
+ *
+ * @param groupTable - The group's kept level-0 splats.
+ * @param levels - Total ladder levels (must be >= 1).
+ * @param createDevice - Optional factory yielding a `GraphicsDevice`.
+ * @returns Array of `levels` DataTables from finest (0) to coarsest (`levels - 1`).
+ */
+const buildGroupLadder = async (
+    groupTable: DataTable,
+    levels: number,
+    createDevice?: DeviceCreator
+): Promise<DataTable[]> => {
+    if (levels < 1) {
+        throw new Error(`buildGroupLadder requires levels >= 1, got ${levels}`);
+    }
+    const ladder: DataTable[] = [groupTable];
+    const baseCount = groupTable.numRows;
+    let prev = groupTable;
+    for (let l = 1; l < levels; ++l) {
+        const want = Math.max(1, Math.ceil(baseCount / (2 ** l)));
+        if (prev.numRows > want) {
+            prev = await simplifySingleGroup(prev, want, createDevice, true);
+        }
+        ladder.push(prev);
+    }
+    return ladder;
+};
+
+export { buildGroupLadder, sortByVisibility, simplifyGaussians };
+export type { SimplifyGaussiansOptions };
