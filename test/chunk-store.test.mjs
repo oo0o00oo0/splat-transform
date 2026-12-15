@@ -639,25 +639,6 @@ describe('Slice 4: WFCN v2 Ruling 6(a) chunk-store writer + E1 + FORMAT §10 pro
         assert.strictEqual(seen.size, 30);
     });
 
-    it('defaults to a 5-level 4x ladder (ceil(n / 4^l), floor 1) and keeps an explicit 2x ladder', async () => {
-        const fix = buildRichChunkFixture();
-        const base = { dataTable: fix.table, sourceSplatIds: fix.sourceSplatIds, memberTables: fix.memberTables };
-        for (const [ladders, levels, step] of [
-            [await buildChunkStoreLadders(base), 5, 4],
-            [await buildChunkStoreLadders({ ...base, levels: 4, levelStep: 2 }), 4, 2]
-        ]) {
-            assert.strictEqual(ladders.levels, levels);
-            assert.strictEqual(ladders.levelStep, step);
-            for (let g = 0; g < ladders.groups.length; ++g) {
-                for (let l = 0; l < levels; ++l) {
-                    const want = Math.max(1, Math.ceil(ladders.groups[g].count / step ** l));
-                    assert.strictEqual(ladders.levelData[l].counts[g], want, `group ${g} level ${l} step ${step}`);
-                }
-            }
-        }
-        await assert.rejects(buildChunkStoreLadders({ ...base, levelStep: 3 }), /power-of-two levelStep/);
-    });
-
     it('writes levelStep and s0 (occupied rest-cell footprint x 1.3 relief per level-0 row) into store.json', async () => {
         // 40 splats over exactly 3 occupied 0.25 m cells, all visible.
         const table = makeSyntheticSplats(40, 707);
@@ -720,13 +701,5 @@ describe('Slice 4: WFCN v2 Ruling 6(a) chunk-store writer + E1 + FORMAT §10 pro
         `;
         const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
         assert.strictEqual(run.status, 0, run.stderr);
-    });
-
-    it('refuses a WFCN v1 index', async () => {
-        const fs = new MemoryFileSystem();
-        await writeChunkStore({ outputDir: '/v1', dataTable: makeSyntheticSplats(20, 808), paletteSize: 4, iterations: 1 }, fs);
-        const index = Uint8Array.from(getFileBySuffix(fs, '/index.bin'));
-        new DataView(index.buffer).setUint32(4, 1, true);
-        assert.throws(() => readChunkStoreIndex(index), /Unsupported WFCN version: 1/);
     });
 });

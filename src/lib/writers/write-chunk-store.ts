@@ -161,7 +161,7 @@ type WriteChunkStoreOptions = {
     codec?: WebPCodec;
     /** Also write individual `u/<u>/<component>.webp` & `u/<u>/identity.bin` files beside `pack.bin` (default `false`). */
     writeUnitFiles?: boolean;
-    /** Node worker threads encoding units (default `WILDFLOW_WEBP_WORKERS`, else `min(6, cores - 1)`); output never depends on it. */
+    /** Node worker threads encoding units (default `min(6, cores - 1)`); output never depends on it. */
     workers?: number;
 };
 
@@ -702,6 +702,8 @@ const buildChunkStoreLadders = async (options: {
         levelCounts[0][g] = G.count;
         levelStarts[0][g] = G.start;
 
+        if (levels === 1) continue;
+
         const groupCols: Column[] = ALL_COLS.map((name, c) => {
             const arr = new Float32Array(G.count);
             for (let i = 0; i < G.count; ++i) {
@@ -888,17 +890,15 @@ const appendIdentityPart = (
 
 type UnitInputs = { rows: Float32Array<ArrayBuffer>; labels: Uint32Array<ArrayBuffer>; identity: Uint8Array<ArrayBuffer> };
 
-// Node worker threads for unit encoding: `workers`, else `WILDFLOW_WEBP_WORKERS`, else every core but one (at
-// most 6, bounding the WASM heaps). Outside Node there are no worker threads, so encoding stays inline.
+// Node worker threads for unit encoding: `workers`, else every core but one (at most 6, bounding the WASM
+// heaps). Outside Node there are no worker threads, so encoding stays inline.
 const resolveUnitWorkers = async (workers?: number): Promise<number> => {
     if (typeof process === 'undefined' || !process.versions?.node) return 1;
-    const env = process.env.WILDFLOW_WEBP_WORKERS;
-    const requested = workers ?? (env === undefined ? undefined : Number(env));
-    if (requested !== undefined) {
-        if (!Number.isInteger(requested) || requested < 1) {
-            throw new Error(`Chunk store workers must be a positive integer, got ${workers ?? env}`);
+    if (workers !== undefined) {
+        if (!Number.isInteger(workers) || workers < 1) {
+            throw new Error(`Chunk store workers must be a positive integer, got ${workers}`);
         }
-        return requested;
+        return workers;
     }
     const os = await import('node:os');
     return Math.max(1, Math.min(6, (os.availableParallelism?.() ?? os.cpus().length) - 1));
