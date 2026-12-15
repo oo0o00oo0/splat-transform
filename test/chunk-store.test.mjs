@@ -7,6 +7,7 @@
  */
 
 import assert from 'node:assert';
+import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
 import {
@@ -20,6 +21,7 @@ import {
     WebPCodec,
     assignSharedHarmonicsPalette,
     buildChunkStoreLadders,
+    computeStoreS0,
     decodeUnitIdentity,
     encodeHarmonicsPaletteFromFloat32,
     fitSharedHarmonicsPalette,
@@ -635,5 +637,96 @@ describe('Slice 4: WFCN v2 Ruling 6(a) chunk-store writer + E1 + FORMAT §10 pro
             }
         }
         assert.strictEqual(seen.size, 30);
+    });
+
+    it('defaults to a 5-level 4x ladder (ceil(n / 4^l), floor 1) and keeps an explicit 2x ladder', async () => {
+        const fix = buildRichChunkFixture();
+        const base = { dataTable: fix.table, sourceSplatIds: fix.sourceSplatIds, memberTables: fix.memberTables };
+        for (const [ladders, levels, step] of [
+            [await buildChunkStoreLadders(base), 5, 4],
+            [await buildChunkStoreLadders({ ...base, levels: 4, levelStep: 2 }), 4, 2]
+        ]) {
+            assert.strictEqual(ladders.levels, levels);
+            assert.strictEqual(ladders.levelStep, step);
+            for (let g = 0; g < ladders.groups.length; ++g) {
+                for (let l = 0; l < levels; ++l) {
+                    const want = Math.max(1, Math.ceil(ladders.groups[g].count / step ** l));
+                    assert.strictEqual(ladders.levelData[l].counts[g], want, `group ${g} level ${l} step ${step}`);
+                }
+            }
+        }
+        await assert.rejects(buildChunkStoreLadders({ ...base, levelStep: 3 }), /power-of-two levelStep/);
+    });
+
+    it('writes levelStep and s0 (occupied rest-cell footprint x 1.3 relief per level-0 row) into store.json', async () => {
+        // 40 splats over exactly 3 occupied 0.25 m cells, all visible.
+        const table = makeSyntheticSplats(40, 707);
+        const x = table.getColumnByName('x').data;
+        const y = table.getColumnByName('y').data;
+        const cells = [[0.05, 0.05], [0.3, 0.05], [1.05, 2.05]];
+        for (let i = 0; i < 40; ++i) {
+            const [cx, cy] = cells[i % 3];
+            x[i] = cx + (i % 7) * 0.02;
+            y[i] = cy + (i % 5) * 0.02;
+        }
+        const fs = new MemoryFileSystem();
+        await writeChunkStore({ outputDir: '/s0', dataTable: table, unitRows: 16, paletteSize: 8, iterations: 2 }, fs);
+        const manifest = JSON.parse(new TextDecoder().decode(getFileBySuffix(fs, '/store.json')));
+
+        const s0 = Math.sqrt((3 * 0.25 * 0.25 * 1.3) / 40);
+        assert.strictEqual(manifest.levels, 5);
+        assert.strictEqual(manifest.levelStep, 4);
+        assert(Number.isFinite(manifest.s0) && manifest.s0 > 0);
+        assert(Math.abs(manifest.s0 - s0) < 1e-12, `s0 ${manifest.s0} != ${s0}`);
+
+        // Same footprint far from the origin (any frame) gives the same spacing.
+        const rows = new Float32Array(3 * 59);
+        cells.forEach(([cx, cy], i) => { rows[i * 59] = 1e6 + cx; rows[i * 59 + 1] = 1e6 + cy; });
+        assert.strictEqual(computeStoreS0(rows, 3, 0.25), Math.sqrt((3 * 0.0625 * 1.3) / 3));
+    });
+
+    it('writes byte-identical stores with workers: 1 and workers: 4', async () => {
+        const fix = buildRichChunkFixture();
+        const opts = {
+            outputDir: '/store',
+            dataTable: fix.table,
+            sourceSplatIds: fix.sourceSplatIds,
+            memberTables: fix.memberTables,
+            unitRows: 16,
+            paletteSize: 16,
+            iterations: 3
+        };
+        const inline = new MemoryFileSystem();
+        const pooled = new MemoryFileSystem();
+        await writeChunkStore({ ...opts, workers: 1 }, inline);
+        await writeChunkStore({ ...opts, workers: 4 }, pooled);
+
+        assert(readChunkStoreIndex(getFileBySuffix(inline, '/index.bin')).units >= 4, 'enough units to run the worker pool');
+        for (const file of ['/store.json', '/index.bin', '/tables.bin', '/palette/0.webp', '/pack.bin']) {
+            assert(getFileBySuffix(inline, file), `missing ${file}`);
+        }
+        assertFsByteIdentical(inline, pooled);
+        await assert.rejects(writeChunkStore({ ...opts, workers: 0 }, new MemoryFileSystem()), /positive integer/);
+    });
+
+    it('runs the worker pool under a parent started with `node --input-type=module -e`', () => {
+        const script = `
+            const st = await import(${JSON.stringify(new URL('../dist/index.mjs', import.meta.url).href)});
+            const n = 200;
+            const cols = ['x', 'y', 'z', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3', 'opacity', 'f_dc_0', 'f_dc_1', 'f_dc_2']
+                .map((name, c) => new st.Column(name, Float32Array.from({ length: n }, (_, i) => (c === 6 ? 1 : c < 3 ? (i * 0.37) % 4 : 0.5))));
+            const s = await st.writeChunkStore({ outputDir: '/o', dataTable: new st.DataTable(cols), unitRows: 16, workers: 2 }, new st.MemoryFileSystem());
+            if (s.units < 4) throw new Error('too few units for the pool');
+        `;
+        const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+        assert.strictEqual(run.status, 0, run.stderr);
+    });
+
+    it('refuses a WFCN v1 index', async () => {
+        const fs = new MemoryFileSystem();
+        await writeChunkStore({ outputDir: '/v1', dataTable: makeSyntheticSplats(20, 808), paletteSize: 4, iterations: 1 }, fs);
+        const index = Uint8Array.from(getFileBySuffix(fs, '/index.bin'));
+        new DataView(index.buffer).setUint32(4, 1, true);
+        assert.throws(() => readChunkStoreIndex(index), /Unsupported WFCN version: 1/);
     });
 });

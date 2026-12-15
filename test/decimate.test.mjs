@@ -10,12 +10,13 @@ import assert from 'node:assert';
 import {
     Column,
     DataTable,
+    buildGroupLadder,
     processDataTable,
     sortByVisibility,
     simplifyGaussians
 } from '../src/lib/index.js';
 
-import { createMinimalTestData } from './helpers/test-utils.mjs';
+import { createMinimalTestData, createTestDataTable } from './helpers/test-utils.mjs';
 import { assertClose } from './helpers/summary-compare.mjs';
 
 import { Vec3 } from 'playcanvas';
@@ -718,6 +719,41 @@ describe('decimate Integration', () => {
                 assert(isFinite(col.data[i]),
                     `${col.name}[${i}]=${col.data[i]} should be finite`);
             }
+        }
+    });
+});
+
+describe('buildGroupLadder', () => {
+    const withProvenance = (n) => {
+        const table = createTestDataTable(n);
+        table.addColumn(new Column('_wf_l0_row', Uint32Array.from({ length: n }, (_, i) => i)));
+        return table;
+    };
+
+    it('stores every log2(levelStep)-th pairwise halving, so a 4x ladder is the 2x ladder\'s even levels exactly', async () => {
+        const n = 300;
+        const step4 = await buildGroupLadder(withProvenance(n), 5);
+        const step2 = await buildGroupLadder(withProvenance(n), 9, undefined, 2);
+
+        for (let l = 0; l < 5; ++l) {
+            assert.strictEqual(step4[l].numRows, Math.max(1, Math.ceil(n / 4 ** l)));
+            assert.strictEqual(step2[2 * l].numRows, step4[l].numRows);
+            for (const col of step4[l].columns) {
+                assert.deepStrictEqual(col.data, step2[2 * l].getColumnByName(col.name).data, `level ${l} column ${col.name}`);
+            }
+            // Each merge keeps its dominant member's level-0 row, so provenance only ever narrows.
+            const rows = new Set(step4[l].getColumnByName('_wf_l0_row').data);
+            assert.strictEqual(rows.size, step4[l].numRows);
+            if (l > 0) {
+                const finer = new Set(step4[l - 1].getColumnByName('_wf_l0_row').data);
+                for (const r of rows) assert(finer.has(r), `level ${l} row ${r} not dominant at level ${l - 1}`);
+            }
+        }
+    });
+
+    it('refuses a levelStep that is not a power of two >= 2', async () => {
+        for (const levelStep of [0, 1, 3, 2.5, 6]) {
+            await assert.rejects(buildGroupLadder(withProvenance(8), 3, undefined, levelStep), /power-of-two levelStep/);
         }
     });
 });

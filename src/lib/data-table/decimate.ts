@@ -1219,29 +1219,38 @@ const simplifyGaussians = async (
 };
 
 /**
- * Builds a single group's halving LOD ladder (`ceil(n / 2^k)`, floor 1 row) without ever merging across groups.
- * Level 0 is `groupTable`; each level `k >= 1` is simplified from level `k - 1`.
+ * Builds a single group's LOD ladder without ever merging across groups: stored level `l` holds
+ * `ceil(n / levelStep^l)` rows (floor 1), reached by `log2(levelStep)` pairwise halvings per level so
+ * every merge stays pairwise and the dominant level-0 provenance column survives each step exactly.
  *
  * @param groupTable - The group's kept level-0 splats.
  * @param levels - Total ladder levels (must be >= 1).
  * @param createDevice - Optional factory yielding a `GraphicsDevice`.
+ * @param levelStep - Row ratio between adjacent stored levels (power of two >= 2, default `4`).
  * @returns Array of `levels` DataTables from finest (0) to coarsest (`levels - 1`).
  */
 const buildGroupLadder = async (
     groupTable: DataTable,
     levels: number,
-    createDevice?: DeviceCreator
+    createDevice?: DeviceCreator,
+    levelStep = 4
 ): Promise<DataTable[]> => {
     if (levels < 1) {
         throw new Error(`buildGroupLadder requires levels >= 1, got ${levels}`);
+    }
+    const halvingsPerLevel = Math.round(Math.log2(levelStep));
+    if (!Number.isInteger(levelStep) || levelStep < 2 || (1 << halvingsPerLevel) !== levelStep) {
+        throw new Error(`buildGroupLadder requires power-of-two levelStep >= 2, got ${levelStep}`);
     }
     const ladder: DataTable[] = [groupTable];
     const baseCount = groupTable.numRows;
     let prev = groupTable;
     for (let l = 1; l < levels; ++l) {
-        const want = Math.max(1, Math.ceil(baseCount / (2 ** l)));
-        if (prev.numRows > want) {
-            prev = await simplifySingleGroup(prev, want, createDevice, true);
+        for (let s = 1; s <= halvingsPerLevel; ++s) {
+            const want = Math.max(1, Math.ceil(baseCount / (2 ** ((l - 1) * halvingsPerLevel + s))));
+            if (prev.numRows > want) {
+                prev = await simplifySingleGroup(prev, want, createDevice, true);
+            }
         }
         ladder.push(prev);
     }

@@ -1,5 +1,6 @@
 import { resolve } from 'pathe';
 
+import { ROW_STRIDE, encodeUnit, opacityByte, type EncodedUnit } from './chunk-store-unit';
 import {
     DEFAULT_SHARED_PALETTE_SIZE,
     assignSharedHarmonicsPalette,
@@ -33,8 +34,9 @@ const CHUNK_STORE_COMPONENTS = [
     'identity'
 ] as const;
 
-const DEFAULT_CHUNK_STORE_LEVELS = 8;
-const DEFAULT_CHUNK_STORE_UNIT_ROWS = 2048;
+const DEFAULT_CHUNK_STORE_LEVELS = 5;
+const DEFAULT_CHUNK_STORE_LEVEL_STEP = 4;
+const DEFAULT_CHUNK_STORE_UNIT_ROWS = 16384;
 const DEFAULT_REST_CELL_M = 0.25;
 const DEFAULT_REST_BASE = 100000;
 const NONE_ID = 0xffffffff;
@@ -48,7 +50,6 @@ const BASE_COLS = [
 ] as const;
 
 const ALL_COLS = [...BASE_COLS, ...shRestNames] as const;
-const ROW_STRIDE = ALL_COLS.length; // 59 floats
 const PROVENANCE_COL = '_wf_l0_row';
 
 type ChunkMemberTables = {
@@ -90,6 +91,10 @@ type ChunkStoreLevelData = {
 
 type ChunkStoreLadderSet = {
     levels: number;
+    /** Row ratio between adjacent stored levels (power of two >= 2). */
+    levelStep: number;
+    /** Store-wide effective level-0 splat spacing in metres (`computeStoreS0`). */
+    s0: number;
     restCell: number;
     restBase: number;
     shBands: number;
@@ -126,9 +131,11 @@ type WriteChunkStoreOptions = {
     sourceSplatIds?: Uint32Array;
     /** Optional atom/chunk CSR tables; omit for an unchunked all-rest-cell store. */
     memberTables?: ChunkMemberTables;
-    /** Number of ladder levels (default `8`). */
+    /** Number of ladder levels (default `5`). */
     levels?: number;
-    /** Maximum rows packed into one fetchable unit (default `2048`, Ruling `5(a)`). */
+    /** Row ratio between adjacent ladder levels, a power of two >= 2 (default `4`). */
+    levelStep?: number;
+    /** Maximum rows packed into one fetchable unit (default `16384`). */
     unitRows?: number;
     /** Rest cell grid side in metres (default `0.25`). */
     restCell?: number;
@@ -154,6 +161,8 @@ type WriteChunkStoreOptions = {
     codec?: WebPCodec;
     /** Also write individual `u/<u>/<component>.webp` & `u/<u>/identity.bin` files beside `pack.bin` (default `false`). */
     writeUnitFiles?: boolean;
+    /** Node worker threads encoding units (default `WILDFLOW_WEBP_WORKERS`, else `min(6, cores - 1)`); output never depends on it. */
+    workers?: number;
 };
 
 type ChunkStoreSummary = {
@@ -207,35 +216,6 @@ type DecodedUnitIdentity = {
     chunk: Int32Array;
     atom: Uint32Array;
     source: Float64Array;
-};
-
-// Exact E1 opacity byte rule (`write-sog.ts` / `h-decisive/gen/drop0.mjs`).
-const opacityByte = (opacityLogit: number): number => {
-    return Math.max(0, Math.min(255, Math.trunc(255 / (1 + Math.exp(-opacityLogit)))));
-};
-
-const logTransform = (v: number): number => {
-    return Math.sign(v) * Math.log(Math.abs(v) + 1);
-};
-
-const nearest1d = (cb: Float32Array, v: number): number => {
-    let lo = 0;
-    let hi = cb.length - 1;
-    while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (v < (cb[mid] + cb[mid + 1]) * 0.5) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    return lo;
-};
-
-const textureDims = (n: number): [number, number] => {
-    const w = Math.max(4, Math.ceil(Math.sqrt(n) / 4) * 4);
-    const h = Math.max(4, Math.ceil(n / w / 4) * 4);
-    return [w, h];
 };
 
 // 2D Hilbert curve distance of `(x, y)` on a `2^order x 2^order` grid (`order <= 16`).
@@ -309,31 +289,6 @@ const writeVarint = (out: number[], value: number) => {
         v = Math.floor(v / 128);
     }
     out.push(v);
-};
-
-const deflateRaw = async (bytes: Uint8Array): Promise<Uint8Array> => {
-    const cs = new CompressionStream('deflate-raw');
-    const writer = cs.writable.getWriter();
-    const payload = new Uint8Array(bytes.byteLength);
-    payload.set(bytes);
-    const writePromise = writer.write(payload).then(() => writer.close());
-    const reader = cs.readable.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        total += value.byteLength;
-    }
-    await writePromise;
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-    }
-    return out;
 };
 
 const inflateRaw = async (bytes: Uint8Array): Promise<Uint8Array> => {
@@ -474,29 +429,23 @@ const applyE1Filter = (
     return { kept: [rows[best]], isFloor: true };
 };
 
-// Stage 1+2: partitions level-0 splats into chunks + 0.25m rest cells, applies E1 opacity-0 drop (floor 1),
-// orders kept level-0 rows in FORMAT §10 order, computes Hilbert store order, and builds per-group halving
-// ladders with exact `uint32` dominant level-0 row provenance.
-const buildChunkStoreLadders = async (options: {
+// Stage 1: partitions level-0 splats into chunks + 0.25m rest cells, applies E1 opacity-0 drop (floor 1) and
+// packs kept level-0 rows in FORMAT §10 order. Its own function so the input columns and per-row records are
+// collectable before laddering begins.
+const partitionLevel0 = (options: {
     dataTable: DataTable;
     sourceSplatIds?: Uint32Array;
     memberTables?: ChunkMemberTables;
-    levels?: number;
     restCell?: number;
     restBase?: number;
     dropOpacityZero?: boolean;
-    createDevice?: DeviceCreator;
-}): Promise<ChunkStoreLadderSet> => {
+}) => {
     const plyTable = convertToSpace(options.dataTable, Transform.PLY);
     const N = plyTable.numRows;
     if (N === 0) {
         throw new Error('Chunk store requires at least one Gaussian splat');
     }
 
-    const levels = options.levels ?? DEFAULT_CHUNK_STORE_LEVELS;
-    if (levels < 1) {
-        throw new Error(`Chunk store requires levels >= 1, got ${levels}`);
-    }
     const restCell = options.restCell ?? DEFAULT_REST_CELL_M;
     const dropOpacityZero = options.dropOpacityZero ?? true;
     const shBands = getSHBands(plyTable);
@@ -668,10 +617,82 @@ const buildChunkStoreLadders = async (options: {
         }
     }
 
+    return {
+        restCell,
+        restBase: effectiveRestBase,
+        shBands,
+        rowsBefore: N,
+        rowsL0: totalKeptL0,
+        floorGroups,
+        groups,
+        l0Rows,
+        l0Source,
+        l0Atom,
+        l0AtomPlace,
+        l0Bit
+    };
+};
+
+const STORE_S0_RELIEF = 1.3;
+
+/**
+ * Store-wide effective level-0 splat spacing in metres: `sqrt(occupied XY cell area * relief / rows)`. The
+ * occupied-cell footprint ignores empty water inside the store's bounds, and the relief factor stands in for
+ * reef surface rising out of that footprint (nearest-neighbour spacing would read stacked splats as dense).
+ *
+ * @param l0Rows - Packed level-0 rows (`ROW_STRIDE` floats each, x and y first).
+ * @param rowsL0 - Level-0 row count.
+ * @param cellSideM - Footprint cell side in metres (the store's rest cell).
+ * @returns Positive finite spacing in metres.
+ */
+const computeStoreS0 = (l0Rows: Float32Array, rowsL0: number, cellSideM: number): number => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < rowsL0; ++i) {
+        const base = i * ROW_STRIDE;
+        minX = Math.min(minX, l0Rows[base]);
+        minY = Math.min(minY, l0Rows[base + 1]);
+        maxY = Math.max(maxY, l0Rows[base + 1]);
+    }
+    // Cells keyed relative to the footprint's minimum corner: one exact integer per cell in any frame.
+    const ix0 = Math.floor(minX / cellSideM);
+    const iy0 = Math.floor(minY / cellSideM);
+    const spanY = Math.floor(maxY / cellSideM) - iy0 + 1;
+    const occupied = new Set<number>();
+    for (let i = 0; i < rowsL0; ++i) {
+        const base = i * ROW_STRIDE;
+        const ix = Math.floor(l0Rows[base] / cellSideM) - ix0;
+        const iy = Math.floor(l0Rows[base + 1] / cellSideM) - iy0;
+        occupied.add(ix * spanY + iy);
+    }
+    const areaM2 = occupied.size * cellSideM * cellSideM * STORE_S0_RELIEF;
+    return Math.sqrt(Math.max(1e-6, areaM2) / Math.max(1, rowsL0));
+};
+
+// Stage 1+2: partitions level-0 rows (`partitionLevel0`), computes Hilbert store order, and builds per-group
+// ladders (`ceil(n / levelStep^l)`, floor 1) with exact `uint32` dominant level-0 row provenance.
+const buildChunkStoreLadders = async (options: {
+    dataTable: DataTable;
+    sourceSplatIds?: Uint32Array;
+    memberTables?: ChunkMemberTables;
+    levels?: number;
+    levelStep?: number;
+    restCell?: number;
+    restBase?: number;
+    dropOpacityZero?: boolean;
+    createDevice?: DeviceCreator;
+}): Promise<ChunkStoreLadderSet> => {
+    const levels = options.levels ?? DEFAULT_CHUNK_STORE_LEVELS;
+    if (levels < 1) {
+        throw new Error(`Chunk store requires levels >= 1, got ${levels}`);
+    }
+    const levelStep = options.levelStep ?? DEFAULT_CHUNK_STORE_LEVEL_STEP;
+    const l0 = partitionLevel0(options);
+    const { groups, l0Rows } = l0;
     const numGroups = groups.length;
     const storeOrder = computeHilbertOrder(groups);
 
-    // Build per-group halving ladders (`ceil(n / 2^k)`, floor 1) with uint32 dominant level-0 provenance.
     const levelCounts = Array.from({ length: levels }, () => new Uint32Array(numGroups));
     const levelStarts = Array.from({ length: levels }, () => new Uint32Array(numGroups));
     const perLevelGroupTables: DataTable[][] = Array.from({ length: levels }, () => new Array(numGroups));
@@ -680,8 +701,6 @@ const buildChunkStoreLadders = async (options: {
         const G = groups[g];
         levelCounts[0][g] = G.count;
         levelStarts[0][g] = G.start;
-
-        if (levels === 1) continue;
 
         const groupCols: Column[] = ALL_COLS.map((name, c) => {
             const arr = new Float32Array(G.count);
@@ -695,7 +714,7 @@ const buildChunkStoreLadders = async (options: {
         groupCols.push(new Column(PROVENANCE_COL, prov));
 
         const groupTable = new DataTable(groupCols, Transform.PLY);
-        const ladderTables = await buildGroupLadder(groupTable, levels, options.createDevice);
+        const ladderTables = await buildGroupLadder(groupTable, levels, options.createDevice, levelStep);
         for (let l = 1; l < levels; ++l) {
             perLevelGroupTables[l][g] = ladderTables[l];
             levelCounts[l][g] = ladderTables[l].numRows;
@@ -731,6 +750,7 @@ const buildChunkStoreLadders = async (options: {
                 dominantL0[start + i] = domData[i] >>> 0;
             }
         }
+        perLevelGroupTables[l] = [];
         levelData.push({
             rows,
             dominantL0,
@@ -741,18 +761,20 @@ const buildChunkStoreLadders = async (options: {
 
     return {
         levels,
-        restCell,
-        restBase: effectiveRestBase,
-        shBands,
-        rowsBefore: N,
-        rowsL0: totalKeptL0,
-        floorGroups,
+        levelStep,
+        s0: computeStoreS0(l0Rows, l0.rowsL0, l0.restCell),
+        restCell: l0.restCell,
+        restBase: l0.restBase,
+        shBands: l0.shBands,
+        rowsBefore: l0.rowsBefore,
+        rowsL0: l0.rowsL0,
+        floorGroups: l0.floorGroups,
         groups,
         storeOrder,
-        l0Source,
-        l0Atom,
-        l0AtomPlace,
-        l0Bit,
+        l0Source: l0.l0Source,
+        l0Atom: l0.l0Atom,
+        l0AtomPlace: l0.l0AtomPlace,
+        l0Bit: l0.l0Bit,
         levelData
     };
 };
@@ -864,121 +886,66 @@ const appendIdentityPart = (
     }
 };
 
-const QUAT_DROP_IDX = [
-    [1, 2, 3],
-    [0, 2, 3],
-    [0, 1, 3],
-    [0, 1, 2]
-];
+type UnitInputs = { rows: Float32Array<ArrayBuffer>; labels: Uint32Array<ArrayBuffer>; identity: Uint8Array<ArrayBuffer> };
 
-const encodeUnitWebps = (
-    codec: WebPCodec,
-    rows: Float32Array,
-    n: number,
-    labels: Uint32Array,
+// Node worker threads for unit encoding: `workers`, else `WILDFLOW_WEBP_WORKERS`, else every core but one (at
+// most 6, bounding the WASM heaps). Outside Node there are no worker threads, so encoding stays inline.
+const resolveUnitWorkers = async (workers?: number): Promise<number> => {
+    if (typeof process === 'undefined' || !process.versions?.node) return 1;
+    const env = process.env.WILDFLOW_WEBP_WORKERS;
+    const requested = workers ?? (env === undefined ? undefined : Number(env));
+    if (requested !== undefined) {
+        if (!Number.isInteger(requested) || requested < 1) {
+            throw new Error(`Chunk store workers must be a positive integer, got ${workers ?? env}`);
+        }
+        return requested;
+    }
+    const os = await import('node:os');
+    return Math.max(1, Math.min(6, (os.availableParallelism?.() ?? os.cpus().length) - 1));
+};
+
+// Encodes units on `workers` threads with one unit in flight per worker, so only that many units' packed
+// inputs exist at once; each reply lands at its own unit index, independent of completion order.
+const encodeUnitsInWorkers = async (
+    count: number,
+    workers: number,
+    packUnit: (u: number) => UnitInputs,
     scalesCb: Float32Array,
-    sh0Cb: Float32Array
-): { mins: [number, number, number]; maxs: [number, number, number]; webp: Uint8Array[] } => {
-    const [w, h] = textureDims(n);
-    const px = () => new Uint8Array(w * h * 4);
-    const mL = px();
-    const mU = px();
-    const sh0 = px();
-    const qt = px();
-    const sc = px();
-    const lb = px();
-
-    const mins: [number, number, number] = [Infinity, Infinity, Infinity];
-    const maxs: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < n; ++i) {
-        const base = i * ROW_STRIDE;
-        for (let k = 0; k < 3; ++k) {
-            const v = rows[base + k];
-            if (v < mins[k]) mins[k] = v;
-            if (v > maxs[k]) maxs[k] = v;
-        }
+    sh0Cb: Float32Array,
+    out: EncodedUnit[]
+) => {
+    const { Worker } = await import('node:worker_threads');
+    const url = new URL('./chunk-store-unit-worker.mjs', import.meta.url);
+    const workerData = { scalesCb, sh0Cb, webpWasmUrl: WebPCodec.wasmUrl };
+    // The worker bundle needs no Node flags, and inheriting the parent's can break it (`--input-type` with `-e`).
+    const pool = Array.from({ length: workers }, () => new Worker(url, { workerData, execArgv: [] }));
+    let next = 0;
+    try {
+        await Promise.all(pool.map(worker => new Promise<void>((resolveDone, reject) => {
+            const feed = () => {
+                if (next === count) {
+                    resolveDone();
+                    return;
+                }
+                try {
+                    const u = next++;
+                    const { rows, labels, identity } = packUnit(u);
+                    worker.postMessage({ u, rows, labels, identity }, [rows.buffer, labels.buffer, identity.buffer]);
+                } catch (err) {
+                    reject(err);
+                }
+            };
+            worker.on('message', ({ u, mins, maxs, pieces }: EncodedUnit & { u: number }) => {
+                out[u] = { mins, maxs, pieces };
+                feed();
+            });
+            worker.on('error', reject);
+            worker.on('exit', code => reject(new Error(`Chunk store unit worker exited with code ${code}`)));
+            feed();
+        })));
+    } finally {
+        await Promise.all(pool.map(worker => worker.terminate()));
     }
-
-    const lmin: [number, number, number] = [logTransform(mins[0]), logTransform(mins[1]), logTransform(mins[2])];
-    const lmax: [number, number, number] = [logTransform(maxs[0]), logTransform(maxs[1]), logTransform(maxs[2])];
-    const d0 = lmax[0] - lmin[0];
-    const d1 = lmax[1] - lmin[1];
-    const d2 = lmax[2] - lmin[2];
-
-    const q = [0, 0, 0, 0];
-    const sqrt2 = Math.SQRT2;
-
-    for (let i = 0; i < n; ++i) {
-        const r = i * ROW_STRIDE;
-        const t = i * 4;
-
-        const x = d0 > 0 ? Math.max(0, Math.min(65535, Math.trunc(65535 * (logTransform(rows[r + 0]) - lmin[0]) / d0))) : 0;
-        const y = d1 > 0 ? Math.max(0, Math.min(65535, Math.trunc(65535 * (logTransform(rows[r + 1]) - lmin[1]) / d1))) : 0;
-        const z = d2 > 0 ? Math.max(0, Math.min(65535, Math.trunc(65535 * (logTransform(rows[r + 2]) - lmin[2]) / d2))) : 0;
-
-        mL[t + 0] = x & 0xff;
-        mL[t + 1] = y & 0xff;
-        mL[t + 2] = z & 0xff;
-        mL[t + 3] = 0xff;
-
-        mU[t + 0] = (x >> 8) & 0xff;
-        mU[t + 1] = (y >> 8) & 0xff;
-        mU[t + 2] = (z >> 8) & 0xff;
-        mU[t + 3] = 0xff;
-
-        q[0] = rows[r + 6];
-        q[1] = rows[r + 7];
-        q[2] = rows[r + 8];
-        q[3] = rows[r + 9];
-        const len = Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-        if (len > 0) {
-            q[0] /= len; q[1] /= len; q[2] /= len; q[3] /= len;
-        } else {
-            q[0] = 1; q[1] = 0; q[2] = 0; q[3] = 0;
-        }
-        let maxComp = 0;
-        for (let j = 1; j < 4; ++j) {
-            if (Math.abs(q[j]) > Math.abs(q[maxComp])) maxComp = j;
-        }
-        if (q[maxComp] < 0) {
-            q[0] = -q[0]; q[1] = -q[1]; q[2] = -q[2]; q[3] = -q[3];
-        }
-        q[0] *= sqrt2; q[1] *= sqrt2; q[2] *= sqrt2; q[3] *= sqrt2;
-        const ix = QUAT_DROP_IDX[maxComp];
-        qt[t + 0] = Math.max(0, Math.min(255, Math.trunc(255 * (q[ix[0]] * 0.5 + 0.5))));
-        qt[t + 1] = Math.max(0, Math.min(255, Math.trunc(255 * (q[ix[1]] * 0.5 + 0.5))));
-        qt[t + 2] = Math.max(0, Math.min(255, Math.trunc(255 * (q[ix[2]] * 0.5 + 0.5))));
-        qt[t + 3] = 252 + maxComp;
-
-        sc[t + 0] = nearest1d(scalesCb, rows[r + 3]);
-        sc[t + 1] = nearest1d(scalesCb, rows[r + 4]);
-        sc[t + 2] = nearest1d(scalesCb, rows[r + 5]);
-        sc[t + 3] = 0xff;
-
-        sh0[t + 0] = nearest1d(sh0Cb, rows[r + 11]);
-        sh0[t + 1] = nearest1d(sh0Cb, rows[r + 12]);
-        sh0[t + 2] = nearest1d(sh0Cb, rows[r + 13]);
-        sh0[t + 3] = opacityByte(rows[r + 10]);
-
-        const label = labels[i];
-        lb[t + 0] = 0xff & label;
-        lb[t + 1] = 0xff & (label >> 8);
-        lb[t + 2] = 0;
-        lb[t + 3] = 0xff;
-    }
-
-    return {
-        mins: lmin,
-        maxs: lmax,
-        webp: [
-            codec.encodeLosslessRGBA(mL, w, h),
-            codec.encodeLosslessRGBA(mU, w, h),
-            codec.encodeLosslessRGBA(sh0, w, h),
-            codec.encodeLosslessRGBA(qt, w, h),
-            codec.encodeLosslessRGBA(sc, w, h),
-            codec.encodeLosslessRGBA(lb, w, h)
-        ]
-    };
 };
 
 const fitSharedCodebooks = (ladderSet: ChunkStoreLadderSet): { scales: Float32Array; sh0: Float32Array } => {
@@ -1046,6 +1013,7 @@ const writeChunkStoreFromLadders = async (
         createDevice?: DeviceCreator;
         codec?: WebPCodec;
         writeUnitFiles?: boolean;
+        workers?: number;
     },
     fs: FileSystem
 ): Promise<ChunkStoreSummary> => {
@@ -1105,21 +1073,12 @@ const writeChunkStoreFromLadders = async (
     const { units, place } = planUnits(ladderSet, unitRows);
 
     // 4. Encode every unit (6 WebP components + deflate-raw FORMAT §10 identity).
-    const unitRecords: {
-        level: number;
-        set: number;
-        rows: number;
-        mins: [number, number, number];
-        maxs: [number, number, number];
-        pieces: Uint8Array[]; // 7 contiguous components in CHUNK_STORE_COMPONENTS order
-    }[] = new Array(units.length);
-
-    for (let u = 0; u < units.length; ++u) {
+    const packUnit = (u: number): UnitInputs => {
         const { level: l, rows: n, members } = units[u];
         const ld = ladderSet.levelData[l];
         const lbl = levelLabels[l];
-        const unitRowsBuf = new Float32Array(n * ROW_STRIDE);
-        const unitLabels = new Uint32Array(n);
+        const rows = new Float32Array(n * ROW_STRIDE);
+        const labels = new Uint32Array(n);
         const idRaw: number[] = [];
 
         for (let mi = 0; mi < members.length; ++mi) {
@@ -1131,24 +1090,25 @@ const writeChunkStoreFromLadders = async (
             for (let i = 0; i < cnt; ++i) {
                 const srcRow = start + order[i];
                 const srcBase = srcRow * ROW_STRIDE;
-                unitRowsBuf.set(ld.rows.subarray(srcBase, srcBase + ROW_STRIDE), (off + i) * ROW_STRIDE);
-                unitLabels[off + i] = lbl[srcRow];
+                rows.set(ld.rows.subarray(srcBase, srcBase + ROW_STRIDE), (off + i) * ROW_STRIDE);
+                labels[off + i] = lbl[srcRow];
                 domL0[i] = ld.dominantL0 ? ld.dominantL0[srcRow] : srcRow;
             }
 
             appendIdentityPart(ladderSet, g, l, domL0, idRaw);
         }
+        return { rows, labels, identity: Uint8Array.from(idRaw) };
+    };
 
-        const encoded = encodeUnitWebps(codec, unitRowsBuf, n, unitLabels, scalesCb, sh0Cb);
-        const idBytes = await deflateRaw(Uint8Array.from(idRaw));
-        unitRecords[u] = {
-            level: l,
-            set: 0,
-            rows: n,
-            mins: encoded.mins,
-            maxs: encoded.maxs,
-            pieces: [...encoded.webp, idBytes]
-        };
+    const encoded: EncodedUnit[] = new Array(units.length);
+    const workers = units.length < 4 ? 1 : Math.min(units.length, await resolveUnitWorkers(options.workers));
+    if (workers > 1) {
+        await encodeUnitsInWorkers(units.length, workers, packUnit, scalesCb, sh0Cb, encoded);
+    } else {
+        for (let u = 0; u < units.length; ++u) {
+            const { rows, labels, identity } = packUnit(u);
+            encoded[u] = await encodeUnit(codec, rows, labels, identity, scalesCb, sh0Cb);
+        }
     }
 
     // 5. Build index.bin (WFCN version=2, components=7).
@@ -1185,11 +1145,11 @@ const writeChunkStoreFromLadders = async (
         }
     }
 
-    for (let u = 0; u < unitRecords.length; ++u) {
-        const rec = unitRecords[u];
-        iv.setUint32(o, rec.level, true);
-        iv.setUint32(o + 4, rec.set, true);
-        iv.setUint32(o + 8, rec.rows, true);
+    for (let u = 0; u < units.length; ++u) {
+        const rec = encoded[u];
+        iv.setUint32(o, units[u].level, true);
+        iv.setUint32(o + 4, 0, true);
+        iv.setUint32(o + 8, units[u].rows, true);
         o += 12;
         for (let k = 0; k < 3; ++k, o += 4) iv.setFloat32(o, rec.mins[k], true);
         for (let k = 0; k < 3; ++k, o += 4) iv.setFloat32(o, rec.maxs[k], true);
@@ -1231,11 +1191,10 @@ const writeChunkStoreFromLadders = async (
         packTotal += palette.webp.byteLength;
 
         for (let l = ladderSet.levels - 1; l >= 0; --l) {
-            for (let u = 0; u < unitRecords.length; ++u) {
-                const rec = unitRecords[u];
-                if (rec.level !== l) continue;
+            for (let u = 0; u < units.length; ++u) {
+                if (units[u].level !== l) continue;
                 for (let c = 0; c < numComponents; ++c) {
-                    const bytes = rec.pieces[c];
+                    const bytes = encoded[u].pieces[c];
                     await packWriter.write(bytes);
                     packTotal += bytes.byteLength;
                 }
@@ -1253,13 +1212,13 @@ const writeChunkStoreFromLadders = async (
 
     if (options.writeUnitFiles) {
         await fs.mkdir(resolve(outDir, 'u'));
-        for (let u = 0; u < unitRecords.length; ++u) {
+        for (let u = 0; u < units.length; ++u) {
             const uDir = resolve(outDir, `u/${u}`);
             await fs.mkdir(uDir);
             for (let c = 0; c < numComponents; ++c) {
                 const cname = CHUNK_STORE_COMPONENTS[c];
                 const ext = cname === 'identity' ? 'bin' : 'webp';
-                await writeFile(fs, resolve(uDir, `${cname}.${ext}`), unitRecords[u].pieces[c]);
+                await writeFile(fs, resolve(uDir, `${cname}.${ext}`), encoded[u].pieces[c]);
             }
         }
     }
@@ -1273,6 +1232,8 @@ const writeChunkStoreFromLadders = async (
         packLayout: 'unit-blob',
         unitRows,
         levels: ladderSet.levels,
+        levelStep: ladderSet.levelStep,
+        s0: ladderSet.s0,
         groups: numGroups,
         units: units.length,
         tableSets: 1,
@@ -1326,6 +1287,7 @@ const writeChunkStore = async (options: WriteChunkStoreOptions, fs: FileSystem):
         sourceSplatIds: options.sourceSplatIds,
         memberTables: options.memberTables,
         levels: options.levels,
+        levelStep: options.levelStep,
         restCell: options.restCell,
         restBase: options.restBase,
         dropOpacityZero: options.dropOpacityZero,
@@ -1344,7 +1306,8 @@ const writeChunkStore = async (options: WriteChunkStoreOptions, fs: FileSystem):
         levelLabels: options.levelLabels,
         createDevice: options.createDevice,
         codec: options.codec,
-        writeUnitFiles: options.writeUnitFiles
+        writeUnitFiles: options.writeUnitFiles,
+        workers: options.workers
     }, fs);
 };
 
@@ -1365,7 +1328,7 @@ const readChunkStoreIndex = (buffer: ArrayBuffer | Uint8Array): ParsedChunkStore
     const groups = v.getUint32(12, true);
     const units = v.getUint32(16, true);
     const components = v.getUint32(20, true);
-    if (version !== 1 && version !== 2) {
+    if (version !== CHUNK_STORE_VERSION) {
         throw new Error(`Unsupported WFCN version: ${version}`);
     }
 
@@ -1447,8 +1410,8 @@ const readChunkStoreTables = (buffer: ArrayBuffer | Uint8Array): ParsedChunkStor
     return sets;
 };
 
-// Computes exact byte `[offset, length]` ranges in `pack.bin` for every palette and `(unit, component)`.
-// Supports both `version = 1` (component-major) and `version = 2` (Ruling `6(a)` single-blob-per-unit).
+// Computes exact byte `[offset, length]` ranges in `pack.bin` for every palette and `(unit, component)`
+// (Ruling `6(a)` single blob per unit, levels coarsest first).
 const packChunkStoreRanges = (idx: ParsedChunkStoreIndex, sets: readonly ParsedChunkStoreTableSet[]) => {
     let at = 0;
     const palette: [number, number][] = sets.map((s) => {
@@ -1458,24 +1421,12 @@ const packChunkStoreRanges = (idx: ParsedChunkStoreIndex, sets: readonly ParsedC
     });
 
     const start = new Float64Array(idx.units * idx.components);
-    if (idx.version === 2) {
-        for (let l = idx.levels - 1; l >= 0; --l) {
-            for (let u = 0; u < idx.units; ++u) {
-                if (idx.unit.level[u] !== l) continue;
-                for (let c = 0; c < idx.components; ++c) {
-                    start[u * idx.components + c] = at;
-                    at += idx.unit.lengths[u * idx.components + c];
-                }
-            }
-        }
-    } else {
-        for (let l = idx.levels - 1; l >= 0; --l) {
+    for (let l = idx.levels - 1; l >= 0; --l) {
+        for (let u = 0; u < idx.units; ++u) {
+            if (idx.unit.level[u] !== l) continue;
             for (let c = 0; c < idx.components; ++c) {
-                for (let u = 0; u < idx.units; ++u) {
-                    if (idx.unit.level[u] !== l) continue;
-                    start[u * idx.components + c] = at;
-                    at += idx.unit.lengths[u * idx.components + c];
-                }
+                start[u * idx.components + c] = at;
+                at += idx.unit.lengths[u * idx.components + c];
             }
         }
     }
@@ -1485,9 +1436,6 @@ const packChunkStoreRanges = (idx: ParsedChunkStoreIndex, sets: readonly ParsedC
         bytes: at,
         piece: (u: number, c: number): [number, number] => [start[u * idx.components + c], idx.unit.lengths[u * idx.components + c]],
         unitBlob: (u: number): [number, number] => {
-            if (idx.version !== 2) {
-                throw new Error('unitBlob is only contiguous for WFCN version 2');
-            }
             const first = start[u * idx.components];
             let len = 0;
             for (let c = 0; c < idx.components; ++c) len += idx.unit.lengths[u * idx.components + c];
@@ -1592,12 +1540,14 @@ export {
     CHUNK_STORE_MAGIC,
     CHUNK_STORE_VERSION,
     DEFAULT_CHUNK_STORE_LEVELS,
+    DEFAULT_CHUNK_STORE_LEVEL_STEP,
     DEFAULT_CHUNK_STORE_UNIT_ROWS,
     DEFAULT_REST_BASE,
     DEFAULT_REST_CELL_M,
     NONE_ID,
     buildChunkStoreLadders,
     computeHilbertOrder,
+    computeStoreS0,
     decodeUnitIdentity,
     hilbert2d,
     opacityByte,
