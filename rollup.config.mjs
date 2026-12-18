@@ -32,7 +32,7 @@ const esm = {
         sourcemap: true,
         entryFileNames: 'index.mjs'
     },
-    external: ['playcanvas', 'node:worker_threads', 'node:os'],
+    external: ['playcanvas'],
     plugins: [
         versionReplace(),
         typescript({
@@ -56,7 +56,7 @@ const cjs = {
         entryFileNames: 'index.cjs',
         exports: 'named'
     },
-    external: ['playcanvas', 'node:worker_threads', 'node:os'],
+    external: ['playcanvas'],
     plugins: [
         versionReplace(),
         typescript({
@@ -79,7 +79,7 @@ const cli = {
         sourcemap: true,
         entryFileNames: 'cli.mjs'
     },
-    external: ['webgpu', 'node:worker_threads', 'node:os'],
+    external: ['webgpu'],
     plugins: [
         versionReplace(),
         typescript({
@@ -93,26 +93,4 @@ const cli = {
     cache: false
 };
 
-// Chunk-store unit encoding worker, loaded beside the library bundle (`write-chunk-store.ts`)
-const chunkStoreUnitWorker = {
-    input: 'src/lib/writers/chunk-store-unit-worker.ts',
-    output: {
-        dir: 'dist',
-        format: 'esm',
-        sourcemap: true,
-        entryFileNames: 'chunk-store-unit-worker.mjs'
-    },
-    external: ['node:worker_threads'],
-    plugins: [
-        typescript({
-            tsconfig: './tsconfig.json',
-            declaration: false,
-            declarationDir: undefined
-        }),
-        resolve(),
-        json()
-    ],
-    cache: false
-};
-
-export default [esm, cjs, cli, chunkStoreUnitWorker];
+export default [esm, cjs, cli];

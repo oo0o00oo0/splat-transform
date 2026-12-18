@@ -1,14 +1,9 @@
 import { basename, dirname, resolve } from 'pathe';
 import { BoundingBox, Mat4, Quat, Vec3 } from 'playcanvas';
 
-import {
-    DEFAULT_SHARED_PALETTE_SIZE,
-    fitSharedHarmonicsPalette,
-    type SharedHarmonicsPalette
-} from './shared-palette';
 import { logWrittenFile } from './utils';
 import { writeSog } from './write-sog.js';
-import { type TypedArray, DataTable, sortMortonOrder, convertToSpace, getSHBands } from '../data-table';
+import { type TypedArray, DataTable, sortMortonOrder, convertToSpace } from '../data-table';
 import { type FileSystem } from '../io/write';
 import { BTreeNode, BTree } from '../spatial';
 import type { DeviceCreator } from '../types';
@@ -184,12 +179,8 @@ type WriteLodOptions = {
     createDevice?: DeviceCreator;
     chunkCount: number;
     chunkExtent: number;
-    /** When `true`, fits one shared seeded harmonics palette on L0 rows; or pass a pre-fitted `SharedHarmonicsPalette`. */
-    sharedPalette?: SharedHarmonicsPalette | boolean;
-    /** Deterministic PRNG seed for harmonics k-means (default `0` when `sharedPalette` is `true`). */
+    /** Deterministic PRNG seed for harmonics k-means. */
     seed?: number;
-    /** Maximum shared harmonics palette entries (default 65,536). */
-    paletteSize?: number;
 };
 
 /**
@@ -335,39 +326,6 @@ const writeLod = async (options: WriteLodOptions, fs: FileSystem) => {
 
     let sogIndex = 0;
 
-    // Resolve optional shared seeded harmonics palette once across all LOD units (Ruling 1(b)).
-    let sharedPaletteForUnits: SharedHarmonicsPalette | undefined;
-    if (options.sharedPalette && getSHBands(dataTable) > 0) {
-        let resolved: SharedHarmonicsPalette | null;
-        if (options.sharedPalette === true) {
-            const l0Rows: number[] = [];
-            for (let i = 0; i < dataTable.numRows; ++i) {
-                if (lodColumn[i] === 0) l0Rows.push(i);
-            }
-            const fitTable = l0Rows.length > 0 && l0Rows.length < dataTable.numRows ?
-                dataTable.clone({ rows: l0Rows }) :
-                dataTable;
-            resolved = await fitSharedHarmonicsPalette(fitTable, {
-                paletteSize: options.paletteSize ?? DEFAULT_SHARED_PALETTE_SIZE,
-                iterations,
-                seed: options.seed ?? 0,
-                createDevice
-            });
-        } else {
-            resolved = options.sharedPalette;
-        }
-
-        if (resolved) {
-            const paletteDir = resolve(outputDir, 'palette');
-            await fs.mkdir(paletteDir);
-            await writeBytes(fs, resolve(paletteDir, '0.webp'), resolved.webp);
-            sharedPaletteForUnits = {
-                ...resolved,
-                filePath: '../palette/0.webp'
-            };
-        }
-    }
-
     // write the environment sog
     if (envDataTable?.numRows > 0) {
         sogIndex++;
@@ -378,9 +336,6 @@ const writeLod = async (options: WriteLodOptions, fs: FileSystem) => {
             // ensure output folder exists before any files are written
             await fs.mkdir(dirname(envPathname));
 
-            const envShared = sharedPaletteForUnits && getSHBands(envDataTable) === sharedPaletteForUnits.bands ?
-                sharedPaletteForUnits :
-                undefined;
             await writeSog({
                 filename: envPathname,
                 dataTable: envDataTable,
@@ -388,7 +343,6 @@ const writeLod = async (options: WriteLodOptions, fs: FileSystem) => {
                 iterations,
                 createDevice,
                 seed: options.seed,
-                sharedPalette: envShared,
                 logging: 'flat'
             }, fs);
         } finally {
@@ -471,7 +425,6 @@ const writeLod = async (options: WriteLodOptions, fs: FileSystem) => {
                     iterations,
                     createDevice,
                     seed: options.seed,
-                    sharedPalette: sharedPaletteForUnits,
                     logging: 'flat'
                 }, fs);
             } finally {

@@ -130,9 +130,7 @@ const writeFile = async (writeOptions: WriteOptions, fs: FileSystem) => {
                 dataTable,
                 envDataTable,
                 iterations: options.iterations,
-                sharedPalette: options.sharedPalette,
                 seed: options.seed,
-                paletteSize: options.paletteSize,
                 createDevice,
                 chunkCount: options.lodChunkCount,
                 chunkExtent: options.lodChunkExtent

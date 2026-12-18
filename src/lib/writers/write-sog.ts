@@ -1,6 +1,5 @@
 import { basename, dirname, resolve } from 'pathe';
 
-import { assignSharedHarmonicsPalette, type SharedHarmonicsPalette } from './shared-palette';
 import { logWrittenFile } from './utils';
 import { Column, DataTable, sortMortonOrder, convertToSpace, getSHBands, shRestNames } from '../data-table';
 import { type FileSystem, writeFile, ZipFileSystem } from '../io/write';
@@ -85,10 +84,6 @@ type WriteSogOptions = {
     createDevice?: DeviceCreator;
     /** Optional deterministic PRNG seed for k-means SH palette fitting. */
     seed?: number;
-    /** Optional shared harmonics palette (skips per-file k-means and assigns nearest entry deterministically). */
-    sharedPalette?: SharedHarmonicsPalette;
-    /** Optional precomputed palette entry indices aligned with `dataTable` rows (used with `sharedPalette`). */
-    shLabels?: Uint16Array | Uint32Array;
     // Controls how writeSog reports its own progress. This only affects
     // writeSog's `Writing` group and per-file size lines; nested algorithm
     // logging (e.g. `kmeans()` SH compression progress bars) still goes to
@@ -321,51 +316,6 @@ const writeSog = async (options: WriteSogOptions, fs: FileSystem) => {
     };
 
     const writeSH = async (shBands: number) => {
-        if (options.sharedPalette) {
-            const palette = options.sharedPalette;
-            if (palette.bands !== shBands) {
-                throw new Error(`Shared palette bands (${palette.bands}) do not match dataTable SH bands (${shBands})`);
-            }
-
-            let centroidsFile: string;
-            if (zipFs || !palette.filePath) {
-                centroidsFile = 'shN_centroids.webp';
-                const pathname = zipFs ? centroidsFile : resolve(dirname(outputFilename), centroidsFile);
-                await writeFile(outputFs, pathname, palette.webp);
-                if (emitInfo && !zipFs) {
-                    logWrittenFile(centroidsFile, palette.webp.byteLength);
-                }
-            } else {
-                centroidsFile = palette.filePath;
-            }
-
-            const assigned = options.shLabels ?
-                null :
-                await assignSharedHarmonicsPalette(dataTable, palette, indices, createDevice);
-
-            const labelsBuf = new Uint8Array(width * height * channels);
-            for (let i = 0; i < indices.length; ++i) {
-                const label = options.shLabels ? options.shLabels[indices[i]] : assigned![i];
-                const ti = layout(i);
-
-                labelsBuf[ti * 4 + 0] = 0xff & label;
-                labelsBuf[ti * 4 + 1] = 0xff & (label >> 8);
-                labelsBuf[ti * 4 + 2] = 0;
-                labelsBuf[ti * 4 + 3] = 0xff;
-            }
-            await writeWebp('shN_labels.webp', labelsBuf);
-
-            return {
-                count: palette.centroids.numRows,
-                bands: shBands,
-                codebook: Array.from(palette.codebook),
-                files: [
-                    centroidsFile,
-                    'shN_labels.webp'
-                ]
-            };
-        }
-
         const shCoeffs = [0, 3, 8, 15][shBands];
         const shColumnNames = shRestNames.slice(0, shCoeffs * 3);
         const shColumns = shColumnNames.map(name => dataTable.getColumnByName(name));
